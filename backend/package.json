@@ -19,6 +19,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
+    "demo": "tsx scripts/demo.ts",
     "start": "node dist/index.js",
     "test": "npx tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit"
