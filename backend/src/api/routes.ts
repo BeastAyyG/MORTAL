@@ -3,8 +3,10 @@
  *
  * Phase 2: intents and actions are live (in-memory stores + deterministic
  * policy engine). Phase 3 added revocation and the Black Box. Phase 4 adds
- * delegation with attenuation + depth checks and revocation cascade. Trust
- * and lifecycle detail views remain 501 stubs for later phases.
+ * delegation with attenuation + depth checks and revocation cascade. Phase 5
+ * adds the Sentinel-gated x402 payment flow (simulated settlement, real path
+ * env-gated). Trust and lifecycle detail views remain 501 stubs for later
+ * phases.
  */
 
 import { randomUUID } from "node:crypto";
@@ -40,6 +42,13 @@ import {
   getAnchorCovering,
   type AnchorRecord,
 } from "../blackbox/anchor.js";
+import {
+  getReceipt,
+  quotePayment,
+  settlePayment,
+  type PaymentQuote,
+  type PaymentReceipt,
+} from "../payments/x402.js";
 import type {
   AgentLifecycleStatus,
   Decision,
@@ -458,6 +467,70 @@ router.post("/actions/execute", (req: Request, res: Response) => {
 });
 
 // --- agent lifecycle / delegation (Phase 4) ---
+// --- agents (Phase 5: creation endpoint, needed to onboard agents) ---
+
+export interface CreateAgentRequest {
+  agent_id: string;
+  permissions: AgentPermissions;
+  expires_at?: string;
+}
+
+export interface CreateAgentResponse {
+  agent_id: string;
+  status: AgentLifecycleStatus;
+}
+
+router.post("/agents", (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Partial<CreateAgentRequest>;
+  if (typeof body.agent_id !== "string" || body.agent_id === "") {
+    res.status(400).json({ error: "agent_id is required" });
+    return;
+  }
+  const subset = validatePermissionSubset(body.permissions);
+  if (!subset.ok) {
+    res
+      .status(400)
+      .json({ error: "invalid permissions", details: subset.details });
+    return;
+  }
+  let expires_at = new Date(Date.now() + 24 * 3600_000).toISOString();
+  if (body.expires_at !== undefined) {
+    if (
+      typeof body.expires_at !== "string" ||
+      Number.isNaN(Date.parse(body.expires_at))
+    ) {
+      res
+        .status(400)
+        .json({ error: "expires_at must be a valid ISO 8601 timestamp" });
+      return;
+    }
+    expires_at = body.expires_at;
+  }
+  try {
+    const agent = createAgent({
+      agent_id: body.agent_id,
+      permissions: subset.permissions,
+      expires_at,
+    });
+    safeRecord({
+      type: "agent_created",
+      agent_id: agent.agent_id,
+      payload: {
+        agent_id: agent.agent_id,
+        permissions: subset.permissions,
+      },
+    });
+    const response: CreateAgentResponse = {
+      agent_id: agent.agent_id,
+      status: agent.status,
+    };
+    res.status(201).json(response);
+  } catch (err) {
+    res.status(409).json({ error: (err as Error).message });
+  }
+});
+
+// --- agent lifecycle / delegation ---
 
 /**
  * Validate the permission_subset body: must be an object with string arrays
@@ -680,6 +753,170 @@ router.get("/incidents/:id/verify", (req: Request, res: Response) => {
       anchor: bundle.anchor,
     },
   });
+});
+
+// ---------- payments (Phase 5: x402 flow, Sentinel-gated) ----------
+
+export interface PayVendorRequest {
+  agent_id: string;
+  task_id: string;
+  tool?: string;
+  vendor: string;
+  amount: number;
+  currency?: string;
+  destination?: string;
+  action_token?: string;
+  approved_by_human?: boolean;
+}
+
+export interface PayVendorResponse {
+  status: "settled" | "blocked" | "awaiting_human_approval";
+  receipt?: PaymentReceipt;
+  quote?: PaymentQuote;
+  decision?: Decision;
+  reason_codes?: ReasonCode[];
+}
+
+export interface GetReceiptResponse {
+  receipt: PaymentReceipt;
+}
+
+router.post("/payments/pay", async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Partial<PayVendorRequest>;
+  const missing: string[] = [];
+  if (typeof body.agent_id !== "string" || body.agent_id === "")
+    missing.push("agent_id");
+  if (typeof body.task_id !== "string" || body.task_id === "")
+    missing.push("task_id");
+  if (typeof body.vendor !== "string" || body.vendor === "")
+    missing.push("vendor");
+  if (typeof body.amount !== "number" || !Number.isFinite(body.amount))
+    missing.push("amount");
+  if (missing.length > 0) {
+    res
+      .status(400)
+      .json({ error: "missing required fields", details: missing });
+    return;
+  }
+
+  const agent_id = body.agent_id as string;
+  const task_id = body.task_id as string;
+  const vendor = body.vendor as string;
+  const amount = body.amount as number;
+  const currency =
+    typeof body.currency === "string" && body.currency !== ""
+      ? body.currency
+      : "INR";
+  const tool =
+    typeof body.tool === "string" && body.tool !== "" ? body.tool : "pay_vendor";
+  const destination =
+    typeof body.destination === "string" && body.destination !== ""
+      ? body.destination
+      : vendor;
+
+  // (a) Sentinel gate: the payment proposal is evaluated BEFORE any
+  // settlement. evaluateAction also consumes the action_token and records
+  // the task's action count.
+  const result = evaluateAction({
+    agent_id,
+    task_id,
+    tool,
+    tool_args: { vendor, currency },
+    amount,
+    destination,
+    action_token: body.action_token,
+  });
+
+  const eventBase = { agent_id, task_id };
+
+  if (result.decision === "BLOCK") {
+    safeRecord({
+      type: "payment_blocked",
+      ...eventBase,
+      payload: {
+        decision: result.decision,
+        reason_codes: result.reason_codes,
+        risk_signals: result.risk_signals,
+        tool,
+        vendor,
+        amount,
+        currency,
+        destination,
+      },
+    });
+    res.status(403).json({
+      status: "blocked",
+      decision: result.decision,
+      reason_codes: result.reason_codes,
+    } satisfies PayVendorResponse);
+    return;
+  }
+
+  if (result.decision === "HUMAN_APPROVAL" && body.approved_by_human !== true) {
+    safeRecord({
+      type: "payment_evaluated",
+      ...eventBase,
+      payload: {
+        status: "awaiting_human_approval",
+        decision: result.decision,
+        reason_codes: result.reason_codes,
+        risk_signals: result.risk_signals,
+        tool,
+        vendor,
+        amount,
+        currency,
+        destination,
+      },
+    });
+    res.status(409).json({
+      status: "awaiting_human_approval",
+      decision: result.decision,
+      reason_codes: result.reason_codes,
+    } satisfies PayVendorResponse);
+    return;
+  }
+
+  // (b) ALLOW (or human-approved HUMAN_APPROVAL): quote, settle, record.
+  const quote = quotePayment({ amount, currency, vendor, recipient: destination });
+  let receipt: PaymentReceipt;
+  try {
+    receipt = await settlePayment({
+      quote_id: quote.quote_id,
+      agent_id,
+      task_id,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+    return;
+  }
+
+  // The simulated flag is recorded prominently: it is what distinguishes a
+  // demo settlement from an on-chain transaction in the evidence log.
+  safeRecord({
+    type: "payment_settled",
+    ...eventBase,
+    payload: {
+      quote,
+      receipt,
+      simulated: receipt.simulated,
+      approved_by_human: body.approved_by_human === true,
+    },
+  });
+
+  res.json({
+    status: "settled",
+    quote,
+    receipt,
+  } satisfies PayVendorResponse);
+});
+
+router.get("/payments/receipts/:id", (req: Request, res: Response) => {
+  const receipt = getReceipt(req.params.id as string);
+  if (!receipt) {
+    res.status(404).json({ error: `unknown receipt: ${req.params.id}` });
+    return;
+  }
+  res.json({ receipt } satisfies GetReceiptResponse);
 });
 
 // ---------- black box anchoring (Phase 3) ----------
