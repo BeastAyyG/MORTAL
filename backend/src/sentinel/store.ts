@@ -52,6 +52,18 @@ export function getIntentByTask(task_id: string): StoredIntent | undefined {
   return id ? intentsById.get(id) : undefined;
 }
 
+/**
+ * Fetch the stored intent granted to an agent (first match in insertion
+ * order), or undefined when the agent has no intent. Used by the delegation
+ * endpoint to enforce the intent's max_delegation_depth.
+ */
+export function getIntentByAgent(agent_id: string): StoredIntent | undefined {
+  for (const intent of intentsById.values()) {
+    if (intent.agent_id === agent_id) return intent;
+  }
+  return undefined;
+}
+
 /** Mark an intent approved. Throws when the id is unknown. */
 export function approveIntent(intent_id: string): StoredIntent {
   const intent = intentsById.get(intent_id);

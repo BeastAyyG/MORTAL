@@ -27,6 +27,8 @@ export interface AgentRecord {
   status: AgentLifecycleStatus;
   parent_agent_id: string | null;
   parent_task_id: string | null;
+  /** Delegation depth: 0 for root agents, parent.depth + 1 for children. */
+  depth: number;
   permissions: AgentPermissions;
   created_at: string;
   expires_at: string;
@@ -37,6 +39,8 @@ export interface CreateAgentParams {
   agent_id: string;
   parent_agent_id?: string;
   parent_task_id?: string;
+  /** Explicit depth; defaults to parent.depth + 1 (or 0 when no parent). */
+  depth?: number;
   permissions: AgentPermissions;
   expires_at: string;
 }
@@ -48,11 +52,16 @@ export function createAgent(params: CreateAgentParams): AgentRecord {
   if (agents.has(params.agent_id)) {
     throw new Error(`agent already registered: ${params.agent_id}`);
   }
+  const parent =
+    params.parent_agent_id !== undefined
+      ? agents.get(params.parent_agent_id)
+      : undefined;
   const record: AgentRecord = {
     agent_id: params.agent_id,
     status: "active",
     parent_agent_id: params.parent_agent_id ?? null,
     parent_task_id: params.parent_task_id ?? null,
+    depth: params.depth ?? (parent ? parent.depth + 1 : 0),
     permissions: {
       tools: [...params.permissions.tools],
       files: [...params.permissions.files],
@@ -74,17 +83,48 @@ export function getAgent(agent_id: string): AgentRecord | undefined {
 }
 
 /**
- * Revoke an agent: status -> "revoked", records revoked_at.
- * (Parent revocation invalidating descendants lands in Phase 3.)
+ * Revoke an agent AND every descendant (children, grandchildren, ...) in one
+ * cascade. Descendants are found by walking each record's parent chain up to
+ * the revoked agent; cycles are guarded by a visited set.
+ *
+ * Returns the revoked agent ids, target first, then descendants in registry
+ * (insertion) order. Re-revoking an already revoked agent keeps its original
+ * revoked_at.
  */
-export function revokeAgent(agent_id: string): AgentRecord {
+export function revokeAgent(agent_id: string): string[] {
   const agent = agents.get(agent_id);
   if (!agent) {
     throw new Error(`unknown agent: ${agent_id}`);
   }
-  agent.status = "revoked";
-  agent.revoked_at = new Date().toISOString();
-  return agent;
+
+  const isDescendantOf = (id: string): boolean => {
+    let current = agents.get(id);
+    const seen = new Set<string>([id]);
+    while (current && current.parent_agent_id !== null) {
+      const parentId = current.parent_agent_id;
+      if (parentId === agent_id) return true;
+      if (seen.has(parentId)) break; // cycle guard
+      seen.add(parentId);
+      current = agents.get(parentId);
+    }
+    return false;
+  };
+
+  const now = new Date().toISOString();
+  const revoked: string[] = [];
+  const revokeOne = (record: AgentRecord): void => {
+    record.status = "revoked";
+    if (record.revoked_at === null) record.revoked_at = now;
+    revoked.push(record.agent_id);
+  };
+
+  revokeOne(agent);
+  for (const record of agents.values()) {
+    if (record.agent_id !== agent_id && isDescendantOf(record.agent_id)) {
+      revokeOne(record);
+    }
+  }
+  return revoked;
 }
 
 /**

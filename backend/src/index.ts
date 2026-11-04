@@ -48,7 +48,7 @@ const PORT = Number(process.env.PORT ?? 3001);
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "mortal-backend", phase: 3 });
+  res.json({ status: "ok", service: "mortal-backend", phase: 4 });
 });
 
 app.use("/api", apiRouter);
