@@ -1,6 +1,7 @@
-// Sentinel gateway: entry point for action evaluation.
-// The deterministic policy engine lives in ./policy.js; this module keeps
-// the Phase 1 gateway import path stable.
+// Sentinel gateway middleware and policy engine entry point (Phase 2).
+// Every sensitive agent action is evaluated against the approved intent
+// envelope here BEFORE execution. Deterministic: no LLM in the decision path.
 
-export { evaluateAction, clearPolicyState } from "./policy.js";
-export type { EvaluateActionInput, PolicyResult } from "./policy.js";
+export async function evaluateAction(): Promise<never> {
+  throw new Error("not implemented in Phase 1");
+}

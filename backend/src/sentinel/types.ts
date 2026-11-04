@@ -12,7 +12,6 @@ export type Decision = "ALLOW" | "BLOCK" | "HUMAN_APPROVAL";
  * Keep in sync with the policy engine and incident records.
  */
 export const ReasonCodes = {
-  // --- Phase 1 codes (kept for evidence-record compatibility) ---
   /** Tool named in the action is not in intent.allowed_tools. */
   TOOL_NOT_ALLOWED: "tool_not_allowed",
   /** File/resource is not in intent.allowed_files. */
@@ -43,43 +42,9 @@ export const ReasonCodes = {
   PARENT_REVOKED: "parent_revoked",
   /** Action fully within the approved intent envelope. */
   WITHIN_INTENT: "within_intent",
-  // --- Phase 2 policy-engine codes (returned by evaluateAction) ---
-  /** No agent with this id is registered. */
-  AGENT_UNKNOWN: "agent_unknown",
-  /** Agent registration has expired (now > agent.expires_at). */
-  AGENT_EXPIRED: "agent_expired",
-  /** No approved intent exists for this task/agent. */
-  INTENT_NOT_APPROVED: "intent_not_approved",
-  /** Tool is not in the agent's permitted tool list. */
-  TOOL_NOT_PERMITTED: "tool_not_permitted",
-  /** File/resource is outside the agent's permitted file scope. */
-  FILE_OUT_OF_SCOPE: "file_out_of_scope",
-  /** Payment amount exceeds the per-action payment cap. */
-  AMOUNT_EXCEEDS_LIMIT: "amount_exceeds_limit",
-  /** Child agent requested a capability its parent never held. */
-  DELEGATION_VIOLATION: "delegation_violation",
-  /** Task has exhausted its action budget. */
-  ACTION_LIMIT_EXCEEDED: "action_limit_exceeded",
-  /** Action passed every policy check. */
-  OK: "ok",
 } as const;
 
 export type ReasonCode = (typeof ReasonCodes)[keyof typeof ReasonCodes];
-
-/** Deterministic risk signals computed on every evaluation. */
-export type RiskSignalName =
-  | "out-of-intent"
-  | "new-destination"
-  | "high-value"
-  | "frequency-spike"
-  | "scope-violation-attempt";
-
-export type RiskSeverity = "low" | "medium" | "high";
-
-export interface RiskSignal {
-  signal: RiskSignalName;
-  severity: RiskSeverity;
-}
 
 /** A Sentinel evaluation record (stored in Black Box as evidence). */
 export interface Evaluation {
@@ -89,7 +54,6 @@ export interface Evaluation {
   tool: string;
   decision: Decision;
   reason_codes: ReasonCode[];
-  risk_signals: RiskSignal[];
   evaluated_at: string;
 }
 
