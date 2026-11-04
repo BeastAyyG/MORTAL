@@ -82,6 +82,11 @@ export function getAgent(agent_id: string): AgentRecord | undefined {
   return agents.get(agent_id);
 }
 
+/** All registered agents, in registration (insertion) order. */
+export function listAgents(): AgentRecord[] {
+  return [...agents.values()];
+}
+
 /**
  * Revoke an agent AND every descendant (children, grandchildren, ...) in one
  * cascade. Descendants are found by walking each record's parent chain up to

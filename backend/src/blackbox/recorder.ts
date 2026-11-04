@@ -131,6 +131,11 @@ export function clearIncidents(): void {
   incidents.clear();
 }
 
+/** All incident groupings, oldest first. */
+export function listIncidents(): IncidentRecord[] {
+  return [...incidents.values()];
+}
+
 // ---------- chain verification ----------
 
 export interface ChainFailure {

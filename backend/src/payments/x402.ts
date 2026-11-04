@@ -213,6 +213,17 @@ export function getReceipt(receipt_id: string): PaymentReceipt | undefined {
   return receipts.get(receipt_id);
 }
 
+/**
+ * All stored receipts, most recent first. Used by the dashboard
+ * GET /api/payments/receipts?limit= endpoint.
+ */
+export function listReceipts(limit: number): PaymentReceipt[] {
+  const all = [...receipts.values()].sort(
+    (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
+  );
+  return all.slice(0, Math.max(0, Math.floor(limit)));
+}
+
 /** Test/demo helper: drops all stored quotes and receipts. */
 export function clearPayments(): void {
   quotes.clear();

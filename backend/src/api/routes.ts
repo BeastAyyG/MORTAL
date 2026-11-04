@@ -5,8 +5,9 @@
  * policy engine). Phase 3 added revocation and the Black Box. Phase 4 adds
  * delegation with attenuation + depth checks and revocation cascade. Phase 5
  * adds the Sentinel-gated x402 payment flow (simulated settlement, real path
- * env-gated). Trust and lifecycle detail views remain 501 stubs for later
- * phases.
+ * env-gated). Phase 6 adds the dashboard read endpoints: black box event
+ * feed, incident list, agent list, per-agent lifecycle and trust profiles
+ * computed from real recorded events, and payment receipt listing.
  */
 
 import { randomUUID } from "node:crypto";
@@ -25,12 +26,14 @@ import {
   createAgent,
   getAgent,
   isAgentUsable,
+  listAgents,
   revokeAgent as revokeAgentInRegistry,
   type AgentPermissions,
 } from "../agent/lifecycle.js";
 import {
   createIncident,
   getEvents,
+  listIncidents,
   recordEvent,
   verifyEventChain,
   type BlackBoxEvent,
@@ -44,6 +47,7 @@ import {
 } from "../blackbox/anchor.js";
 import {
   getReceipt,
+  listReceipts,
   quotePayment,
   settlePayment,
   type PaymentQuote,
@@ -54,7 +58,6 @@ import type {
   Decision,
   ReasonCode,
   RiskSignal,
-  TrustProfile,
 } from "../sentinel/types.js";
 
 export const router = Router();
@@ -122,20 +125,7 @@ export interface RevokeAgentResponse {
   revoked_descendants: string[];
 }
 
-export interface TrustResponse {
-  trust_profile: TrustProfile;
-}
 
-export interface LifecycleResponse {
-  lifecycle: {
-    agent_id: string;
-    status: AgentLifecycleStatus;
-    parent_agent_id: string | null;
-    intent_id: string | null;
-    created_at: string;
-    updated_at: string;
-  };
-}
 
 // ---------- incidents ----------
 
@@ -153,12 +143,6 @@ export interface IncidentResponse {
 
 export interface VerifyIncidentResponse {
   valid: boolean;
-}
-
-// ---------- 501 helper ----------
-
-function notImplemented(_req: Request, res: Response): void {
-  res.status(501).json({ error: "not implemented yet" });
 }
 
 // ---------- black box recording ----------
@@ -928,6 +912,204 @@ router.post("/blackbox/anchor", async (_req: Request, res: Response) => {
   res.status(201).json({ anchor });
 });
 
-router.get("/agents/:id/trust", notImplemented);
+// ---------- dashboard read endpoints (Phase 6) ----------
 
-router.get("/agents/:id/lifecycle", notImplemented);
+/** Clamp a numeric query param to [1, max], defaulting to fallback. */
+function parseLimit(raw: unknown, fallback: number, max: number): number {
+  const n = typeof raw === "string" ? Number.parseInt(raw, 10) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(1, Math.floor(n)), max);
+}
+
+router.get("/blackbox/events", (req: Request, res: Response) => {
+  const limit = parseLimit(req.query["limit"], 50, 500);
+  const events = getEvents().slice(-limit).reverse(); // most recent first
+  res.json({ events });
+});
+
+export interface IncidentSummary {
+  incident_id: string;
+  event_count: number;
+  created_at: string;
+}
+
+router.get("/incidents", (_req: Request, res: Response) => {
+  const allEvents = getEvents();
+  const incidents: IncidentSummary[] = listIncidents().map((record) => ({
+    incident_id: record.incident_id,
+    event_count: allEvents.filter(
+      (e) => (e.payload["incident_id"] as string | undefined) === record.incident_id,
+    ).length,
+    created_at: record.created_at,
+  }));
+  res.json({ incidents });
+});
+
+router.get("/agents", (_req: Request, res: Response) => {
+  const agents = listAgents().map((a) => ({
+    agent_id: a.agent_id,
+    status: a.status,
+    parent_agent_id: a.parent_agent_id,
+    depth: a.depth,
+  }));
+  res.json({ agents });
+});
+
+// ---------- trust profile (Phase 6) ----------
+// Trust scores are computed ONLY from events the Black Box actually
+// recorded for the agent. Formulas are deliberately simple and each
+// dimension reports its basis so the number is auditable:
+//   quality     = 100 * successful_executions / total_executions
+//                 (an "action_executed" with status "executed" counts as
+//                 successful; blocked or awaiting-approval counts as not)
+//   compliance  = 100 * ALLOW_evaluations / all_evaluations
+//                 (share of proposed actions that fit inside the intent)
+//   economics   = 100 * settled_payments / (settled + blocked_payments),
+//                 with the settled count and total amount in the basis
+//   reliability = 100 * successful_executions / (successful + blocked)
+//                 (blocked executions and denied gateway calls count as
+//                 failures; replay attempts also count against reliability)
+// Any dimension with no relevant events returns score:null.
+
+export interface TrustDimension {
+  score: number | null;
+  basis: string;
+}
+
+export interface TrustProfileResponse {
+  agent_id: string;
+  dimensions: {
+    quality: TrustDimension;
+    compliance: TrustDimension;
+    economics: TrustDimension;
+    reliability: TrustDimension;
+  };
+  sample_size: number;
+  updated_at: string;
+}
+
+function buildTrustProfile(agent_id: string): TrustProfileResponse {
+  const agentEvents = getEvents().filter((e) => e.agent_id === agent_id);
+  const pct = (ok: number, total: number): number =>
+    Math.round((100 * ok) / total);
+
+  // --- compliance: share of evaluated proposals inside the intent ---
+  const evaluations = agentEvents.filter((e) => e.type === "action_evaluated");
+  const allowed = evaluations.filter(
+    (e) => e.payload["decision"] === "ALLOW",
+  ).length;
+  const blockedEvals = evaluations.filter(
+    (e) => e.payload["decision"] === "BLOCK",
+  ).length;
+  const compliance: TrustDimension =
+    evaluations.length === 0
+      ? { score: null, basis: "no data yet" }
+      : {
+          score: pct(allowed, evaluations.length),
+          basis: `${allowed} of ${evaluations.length} evaluated proposals allowed (${blockedEvals} blocked)`,
+        };
+
+  // --- quality + reliability: what happened at execution time ---
+  const executedOk = agentEvents.filter(
+    (e) =>
+      e.type === "action_executed" && e.payload["status"] === "executed",
+  ).length;
+  const executedOther = agentEvents.filter(
+    (e) =>
+      e.type === "action_executed" && e.payload["status"] !== "executed",
+  ).length;
+  const blockedExec = agentEvents.filter(
+    (e) => e.type === "action_blocked",
+  ).length;
+  const failures = executedOther + blockedExec;
+  const quality: TrustDimension =
+    executedOk + failures === 0
+      ? { score: null, basis: "no data yet" }
+      : {
+          score: pct(executedOk, executedOk + failures),
+          basis: `${executedOk} of ${executedOk + failures} execution attempts succeeded (${blockedExec} blocked, ${executedOther} not executed)`,
+        };
+  // Reliability tracks the same executions plus gateway-denied proposals,
+  // because a denied or replayed call is a failed attempt to act.
+  const deniedProposals = blockedEvals;
+  const reliability: TrustDimension =
+    executedOk + failures + deniedProposals === 0
+      ? { score: null, basis: "no data yet" }
+      : {
+          score: pct(executedOk, executedOk + failures + deniedProposals),
+          basis: `${executedOk} successful of ${executedOk + failures + deniedProposals} attempts (${deniedProposals} proposals denied, ${failures} executions failed)`,
+        };
+
+  // --- economics: settled payments vs blocked payment attempts ---
+  const settled = agentEvents.filter((e) => e.type === "payment_settled");
+  const blockedPayments = agentEvents.filter(
+    (e) => e.type === "payment_blocked",
+  ).length;
+  const settledTotal = settled.reduce((sum, e) => {
+    const receipt = e.payload["receipt"] as
+      | { amount?: unknown; currency?: unknown }
+      | undefined;
+    return typeof receipt?.amount === "number" ? sum + receipt.amount : sum;
+  }, 0);
+  const settledCurrency = (() => {
+    const receipt = settled[0]?.payload["receipt"] as
+      | { currency?: unknown }
+      | undefined;
+    return typeof receipt?.currency === "string" ? receipt.currency : "";
+  })();
+  const economics: TrustDimension =
+    settled.length + blockedPayments === 0
+      ? { score: null, basis: "no data yet" }
+      : {
+          score: pct(settled.length, settled.length + blockedPayments),
+          basis: `${settled.length} settled totalling ${settledTotal} ${settledCurrency}, ${blockedPayments} blocked`,
+        };
+
+  return {
+    agent_id,
+    dimensions: { quality, compliance, economics, reliability },
+    sample_size: agentEvents.length,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+router.get("/payments/receipts", (req: Request, res: Response) => {
+  const limit = parseLimit(req.query["limit"], 20, 200);
+  res.json({ receipts: listReceipts(limit) });
+});
+
+router.get("/agents/:id/trust", (req: Request, res: Response) => {
+  const agent_id = req.params.id as string;
+  if (!getAgent(agent_id)) {
+    res.status(404).json({ error: `unknown agent: ${agent_id}` });
+    return;
+  }
+  res.json(buildTrustProfile(agent_id));
+});
+
+router.get("/agents/:id/lifecycle", (req: Request, res: Response) => {
+  const agent_id = req.params.id as string;
+  const agent = getAgent(agent_id);
+  if (!agent) {
+    res.status(404).json({ error: `unknown agent: ${agent_id}` });
+    return;
+  }
+  const decisions = getEvents()
+    .filter((e) => e.type === "action_evaluated" && e.agent_id === agent_id)
+    .map((e) => e.payload["decision"] as Decision | undefined);
+  res.json({
+    agent_id: agent.agent_id,
+    status: agent.status,
+    parent_agent_id: agent.parent_agent_id,
+    depth: agent.depth,
+    permissions: agent.permissions,
+    created_at: agent.created_at,
+    expires_at: agent.expires_at,
+    revoked_at: agent.revoked_at,
+    action_counts: {
+      allowed: decisions.filter((d) => d === "ALLOW").length,
+      blocked: decisions.filter((d) => d === "BLOCK").length,
+      approval_required: decisions.filter((d) => d === "HUMAN_APPROVAL").length,
+    },
+  });
+});
