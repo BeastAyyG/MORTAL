@@ -17,6 +17,21 @@ import {
   saveEvaluation,
   saveIntent,
 } from "../sentinel/store.js";
+import { revokeAgent as revokeAgentInRegistry } from "../agent/lifecycle.js";
+import {
+  createIncident,
+  getEvents,
+  recordEvent,
+  verifyEventChain,
+  type BlackBoxEvent,
+  type RecordEventInput,
+} from "../blackbox/recorder.js";
+import { merkleRoot } from "../blackbox/merkle.js";
+import {
+  anchorRoot,
+  getAnchorCovering,
+  type AnchorRecord,
+} from "../blackbox/anchor.js";
 import type {
   AgentLifecycleStatus,
   Decision,
@@ -125,6 +140,49 @@ function notImplemented(_req: Request, res: Response): void {
   res.status(501).json({ error: "not implemented yet" });
 }
 
+// ---------- black box recording ----------
+
+/**
+ * Record a Black Box event without ever breaking the request path.
+ * Recording must never throw: if it does, the API keeps serving.
+ */
+function safeRecord(input: RecordEventInput): BlackBoxEvent | null {
+  try {
+    return recordEvent(input);
+  } catch {
+    return null;
+  }
+}
+
+// ---------- incident bundles ----------
+
+export interface IncidentBundle {
+  incident_id: string;
+  events: BlackBoxEvent[];
+  merkle_root: string;
+  /** Latest anchor covering these events, or null when none exists. */
+  anchor: AnchorRecord | null;
+}
+
+/**
+ * Build an evidence bundle for an incident: every event whose payload
+ * carries the incident_id, plus the Merkle root over their hashes and the
+ * latest anchor covering them.
+ */
+function buildIncidentBundle(incident_id: string): IncidentBundle | null {
+  const bundleEvents = getEvents().filter(
+    (e) => (e.payload["incident_id"] as string | undefined) === incident_id,
+  );
+  if (bundleEvents.length === 0) return null;
+  const lastSeq = bundleEvents[bundleEvents.length - 1]!.seq;
+  return {
+    incident_id,
+    events: bundleEvents,
+    merkle_root: merkleRoot(bundleEvents.map((e) => e.event_hash)),
+    anchor: getAnchorCovering(lastSeq + 1),
+  };
+}
+
 // ---------- intent validation ----------
 
 const REQUIRED_STRING_FIELDS = [
@@ -199,6 +257,12 @@ router.post("/intents", (req: Request, res: Response) => {
     return;
   }
   const stored = saveIntent(validation.envelope);
+  safeRecord({
+    type: "intent_created",
+    agent_id: stored.agent_id,
+    task_id: stored.task_id,
+    payload: { intent_id: stored.intent_id, intent_hash: stored.intent_hash },
+  });
   const response: CreateIntentResponse = {
     intent_id: stored.intent_id,
     intent_hash: stored.intent_hash,
@@ -214,6 +278,12 @@ router.post("/intents/:id/approve", (req: Request, res: Response) => {
     return;
   }
   const approved = approveIntent(intent.intent_id);
+  safeRecord({
+    type: "intent_approved",
+    agent_id: approved.agent_id,
+    task_id: approved.task_id,
+    payload: { intent_id: approved.intent_id },
+  });
   const response: ApproveIntentResponse = {
     intent_id: approved.intent_id,
     status: "approved",
@@ -260,6 +330,28 @@ router.post("/actions/evaluate", (req: Request, res: Response) => {
     reason_codes: evaluation.reason_codes,
     risk_signals: evaluation.risk_signals,
   };
+
+  // Every evaluation is recorded. A BLOCKED evaluation auto-creates an
+  // incident (inc_<evaluation_id>) grouping its evidence.
+  const incident_id =
+    evaluation.decision === "BLOCK" ? `inc_${evaluation.evaluation_id}` : undefined;
+  if (incident_id) {
+    createIncident(incident_id);
+  }
+  safeRecord({
+    type: "action_evaluated",
+    agent_id: evaluation.agent_id,
+    task_id: evaluation.task_id,
+    payload: {
+      evaluation_id: evaluation.evaluation_id,
+      tool: evaluation.tool,
+      decision: evaluation.decision,
+      reason_codes: evaluation.reason_codes,
+      risk_signals: evaluation.risk_signals,
+      ...(incident_id ? { incident_id } : {}),
+    },
+  });
+
   res.json(response);
 });
 
@@ -285,6 +377,16 @@ router.post("/actions/execute", (req: Request, res: Response) => {
   });
 
   if (evaluation.decision === "BLOCK") {
+    safeRecord({
+      type: "action_blocked",
+      agent_id: evaluation.agent_id,
+      task_id: evaluation.task_id,
+      payload: {
+        evaluation_id: evaluation.evaluation_id,
+        decision: evaluation.decision,
+        reason_codes: evaluation.reason_codes,
+      },
+    });
     res.status(403).json({
       status: "blocked",
       evaluation_id: evaluation.evaluation_id,
@@ -296,6 +398,16 @@ router.post("/actions/execute", (req: Request, res: Response) => {
 
   if (evaluation.decision === "HUMAN_APPROVAL") {
     if (body.approved_by_human !== true) {
+      safeRecord({
+        type: "action_executed",
+        agent_id: evaluation.agent_id,
+        task_id: evaluation.task_id,
+        payload: {
+          evaluation_id: evaluation.evaluation_id,
+          decision: evaluation.decision,
+          status: "awaiting_human_approval",
+        },
+      });
       res.status(409).json({
         status: "awaiting_human_approval",
         evaluation_id: evaluation.evaluation_id,
@@ -303,22 +415,96 @@ router.post("/actions/execute", (req: Request, res: Response) => {
       } satisfies ExecuteActionResponse);
       return;
     }
+    safeRecord({
+      type: "action_executed",
+      agent_id: evaluation.agent_id,
+      task_id: evaluation.task_id,
+      payload: {
+        evaluation_id: evaluation.evaluation_id,
+        decision: evaluation.decision,
+        status: "executed",
+        approved_by_human: true,
+        simulated: true,
+      },
+    });
     res.json(simulatedExecution());
     return;
   }
 
+  safeRecord({
+    type: "action_executed",
+    agent_id: evaluation.agent_id,
+    task_id: evaluation.task_id,
+    payload: {
+      evaluation_id: evaluation.evaluation_id,
+      decision: evaluation.decision,
+      status: "executed",
+      simulated: true,
+    },
+  });
   res.json(simulatedExecution());
 });
 
-// --- later phases: agent lifecycle / delegation / incidents / trust ---
+// --- later phases: agent lifecycle / delegation / trust ---
 
 router.post("/agents/:id/delegate", notImplemented);
 
-router.post("/agents/:id/revoke", notImplemented);
+router.post("/agents/:id/revoke", (req: Request, res: Response) => {
+  const agent_id = req.params.id as string;
+  try {
+    const agent = revokeAgentInRegistry(agent_id);
+    safeRecord({
+      type: "agent_revoked",
+      agent_id,
+      payload: { agent_id, revoked_at: agent.revoked_at },
+    });
+    const response: RevokeAgentResponse = { agent_id, status: "revoked" };
+    res.json(response);
+  } catch (err) {
+    res.status(404).json({ error: (err as Error).message });
+  }
+});
 
-router.get("/incidents/:id", notImplemented);
+// ---------- incidents (Phase 3 evidence bundles) ----------
 
-router.get("/incidents/:id/verify", notImplemented);
+router.get("/incidents/:id", (req: Request, res: Response) => {
+  const bundle = buildIncidentBundle(req.params.id as string);
+  if (!bundle) {
+    res.status(404).json({ error: `unknown incident: ${req.params.id}` });
+    return;
+  }
+  res.json({ incident: bundle });
+});
+
+router.get("/incidents/:id/verify", (req: Request, res: Response) => {
+  const bundle = buildIncidentBundle(req.params.id as string);
+  if (!bundle) {
+    res.status(404).json({ error: `unknown incident: ${req.params.id}` });
+    return;
+  }
+  const chainCheck = verifyEventChain(bundle.events);
+  const recomputedRoot = merkleRoot(bundle.events.map((e) => e.event_hash));
+  const rootOk = recomputedRoot === bundle.merkle_root;
+  res.json({
+    valid: chainCheck.valid && rootOk,
+    checked_events: chainCheck.checked_events,
+    merkle_root_ok: rootOk,
+    merkle_root: bundle.merkle_root,
+    details: {
+      failures: chainCheck.failures,
+      anchor: bundle.anchor,
+    },
+  });
+});
+
+// ---------- black box anchoring (Phase 3) ----------
+
+router.post("/blackbox/anchor", async (_req: Request, res: Response) => {
+  const chain = getEvents();
+  const root = merkleRoot(chain.map((e) => e.event_hash));
+  const anchor = await anchorRoot(root, chain.length);
+  res.status(201).json({ anchor });
+});
 
 router.get("/agents/:id/trust", notImplemented);
 
