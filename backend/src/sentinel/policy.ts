@@ -97,9 +97,16 @@ function recordTaskAction(task_id: string, now: number): { recent: number } {
 // ---------- delegation ----------
 
 /**
- * True when the requested capability exceeds what the agent's parent holds
- * (Delegation Passport attenuation). Checks the agent permission fields:
- * tool, resource, destination and amount must each sit within the parent's.
+ * True when the requested capability exceeds the child's attenuated
+ * authority (Delegation Passport attenuation). Two layers are checked:
+ *
+ * 1. The action must sit inside the CHILD's own permission subset (the
+ *    attenuated authority granted at delegation time). A parent-held
+ *    capability the child was never granted is a violation even when the
+ *    child's intent envelope happens to allow it.
+ * 2. The action must sit inside the PARENT's permissions: the child can
+ *    never hold more authority than its parent.
+ *
  * An unknown parent is a violation: attenuation cannot be verified.
  */
 function delegationViolates(
@@ -107,6 +114,17 @@ function delegationViolates(
   input: EvaluateActionInput,
 ): boolean {
   if (!agent.parent_agent_id) return false;
+  const a = agent.permissions;
+  if (!a.tools.includes(input.tool)) return true;
+  if (input.resource && !a.files.includes(input.resource)) return true;
+  if (
+    input.destination &&
+    !a.vendors.includes(input.destination) &&
+    !a.wallets.includes(input.destination)
+  ) {
+    return true;
+  }
+  if (input.amount !== undefined && input.amount > a.max_payment) return true;
   const parent = getAgent(agent.parent_agent_id);
   if (!parent) return true;
   const p = parent.permissions;

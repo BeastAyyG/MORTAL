@@ -2,8 +2,9 @@
  * MORTAL 2.0 REST API contracts.
  *
  * Phase 2: intents and actions are live (in-memory stores + deterministic
- * policy engine). Agent lifecycle, delegation, incidents and trust remain
- * 501 stubs for later phases.
+ * policy engine). Phase 3 added revocation and the Black Box. Phase 4 adds
+ * delegation with attenuation + depth checks and revocation cascade. Trust
+ * and lifecycle detail views remain 501 stubs for later phases.
  */
 
 import { randomUUID } from "node:crypto";
@@ -14,10 +15,17 @@ import {
   approveIntent,
   getEvaluation,
   getIntent,
+  getIntentByAgent,
   saveEvaluation,
   saveIntent,
 } from "../sentinel/store.js";
-import { revokeAgent as revokeAgentInRegistry } from "../agent/lifecycle.js";
+import {
+  createAgent,
+  getAgent,
+  isAgentUsable,
+  revokeAgent as revokeAgentInRegistry,
+  type AgentPermissions,
+} from "../agent/lifecycle.js";
 import {
   createIncident,
   getEvents,
@@ -90,15 +98,19 @@ export interface ExecuteActionResponse {
 
 export interface DelegateRequest {
   child_agent_id: string;
-  permission_subset: Record<string, unknown>;
+  permission_subset: AgentPermissions;
+  expires_at?: string;
 }
 export interface DelegateResponse {
   child_agent_id: string;
+  parent_agent_id: string;
+  depth: number;
 }
 
 export interface RevokeAgentResponse {
   agent_id: string;
   status: "revoked";
+  revoked_descendants: string[];
 }
 
 export interface TrustResponse {
@@ -445,20 +457,193 @@ router.post("/actions/execute", (req: Request, res: Response) => {
   res.json(simulatedExecution());
 });
 
-// --- later phases: agent lifecycle / delegation / trust ---
+// --- agent lifecycle / delegation (Phase 4) ---
 
-router.post("/agents/:id/delegate", notImplemented);
+/**
+ * Validate the permission_subset body: must be an object with string arrays
+ * for tools/files/vendors/wallets and a finite number for max_payment.
+ */
+function validatePermissionSubset(body: unknown): {
+  ok: true;
+  permissions: AgentPermissions;
+} | { ok: false; details: string[] } {
+  const details: string[] = [];
+  if (typeof body !== "object" || body === null) {
+    return { ok: false, details: ["permission_subset must be a JSON object"] };
+  }
+  const b = body as Record<string, unknown>;
+  for (const f of ["tools", "files", "vendors", "wallets"] as const) {
+    if (
+      !Array.isArray(b[f]) ||
+      !(b[f] as unknown[]).every((v) => typeof v === "string")
+    ) {
+      details.push(`${f}: required array of strings`);
+    }
+  }
+  if (typeof b["max_payment"] !== "number" || !Number.isFinite(b["max_payment"])) {
+    details.push("max_payment: required finite number");
+  }
+  if (details.length > 0) return { ok: false, details };
+  return {
+    ok: true,
+    permissions: {
+      tools: [...(b["tools"] as string[])],
+      files: [...(b["files"] as string[])],
+      vendors: [...(b["vendors"] as string[])],
+      wallets: [...(b["wallets"] as string[])],
+      max_payment: b["max_payment"] as number,
+    },
+  };
+}
+
+/**
+ * Check that every entry in the subset sits inside the parent's authority.
+ * Returns one human-readable detail line per excess item.
+ */
+function subsetExcesses(
+  parent: AgentPermissions,
+  subset: AgentPermissions,
+): string[] {
+  const excess: string[] = [];
+  for (const t of subset.tools) {
+    if (!parent.tools.includes(t)) excess.push(`tool "${t}" not held by parent`);
+  }
+  for (const f of subset.files) {
+    if (!parent.files.includes(f)) excess.push(`file "${f}" not held by parent`);
+  }
+  for (const v of subset.vendors) {
+    if (!parent.vendors.includes(v))
+      excess.push(`vendor "${v}" not held by parent`);
+  }
+  for (const w of subset.wallets) {
+    if (!parent.wallets.includes(w))
+      excess.push(`wallet "${w}" not held by parent`);
+  }
+  if (subset.max_payment > parent.max_payment) {
+    excess.push(
+      `max_payment ${subset.max_payment} exceeds parent's ${parent.max_payment}`,
+    );
+  }
+  return excess;
+}
+
+// --- agent lifecycle / delegation ---
+
+router.post("/agents/:id/delegate", (req: Request, res: Response) => {
+  const parent_id = req.params.id as string;
+  const parent = getAgent(parent_id);
+  if (!parent) {
+    res.status(404).json({ error: `unknown agent: ${parent_id}` });
+    return;
+  }
+  if (!isAgentUsable(parent_id)) {
+    res.status(403).json({ error: `parent agent not usable: ${parent_id}` });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Partial<DelegateRequest>;
+  if (typeof body.child_agent_id !== "string" || body.child_agent_id === "") {
+    res.status(400).json({ error: "child_agent_id is required" });
+    return;
+  }
+
+  const subset = validatePermissionSubset(body.permission_subset);
+  if (!subset.ok) {
+    res.status(400).json({ error: "invalid permission_subset", details: subset.details });
+    return;
+  }
+
+  const excesses = subsetExcesses(parent.permissions, subset.permissions);
+  if (excesses.length > 0) {
+    res
+      .status(400)
+      .json({ error: "permission_subset exceeds parent authority", details: excesses });
+    return;
+  }
+
+  // Delegation depth is bounded by the intent governing the parent agent.
+  const intent = getIntentByAgent(parent_id);
+  if (!intent) {
+    res
+      .status(400)
+      .json({ error: `no intent governs parent agent ${parent_id}: cannot verify delegation depth` });
+    return;
+  }
+  const childDepth = parent.depth + 1;
+  if (childDepth > intent.max_delegation_depth) {
+    res.status(400).json({
+      error: "max_delegation_depth exceeded",
+      details: [
+        `child depth ${childDepth} exceeds intent max_delegation_depth ${intent.max_delegation_depth}`,
+      ],
+    });
+    return;
+  }
+
+  let expires_at = parent.expires_at;
+  if (body.expires_at !== undefined) {
+    if (typeof body.expires_at !== "string" || Number.isNaN(Date.parse(body.expires_at))) {
+      res.status(400).json({ error: "expires_at must be a valid ISO 8601 timestamp" });
+      return;
+    }
+    expires_at = body.expires_at;
+  }
+
+  try {
+    const child = createAgent({
+      agent_id: body.child_agent_id,
+      parent_agent_id: parent_id,
+      parent_task_id: intent.task_id,
+      depth: childDepth,
+      permissions: subset.permissions,
+      expires_at,
+    });
+    safeRecord({
+      type: "delegation_created",
+      agent_id: child.agent_id,
+      task_id: intent.task_id,
+      payload: {
+        child_agent_id: child.agent_id,
+        parent_agent_id: parent_id,
+        depth: child.depth,
+        permission_subset: subset.permissions,
+      },
+    });
+    const response: DelegateResponse = {
+      child_agent_id: child.agent_id,
+      parent_agent_id: parent_id,
+      depth: child.depth,
+    };
+    res.status(201).json(response);
+  } catch (err) {
+    res.status(409).json({ error: (err as Error).message });
+  }
+});
 
 router.post("/agents/:id/revoke", (req: Request, res: Response) => {
   const agent_id = req.params.id as string;
   try {
-    const agent = revokeAgentInRegistry(agent_id);
-    safeRecord({
-      type: "agent_revoked",
+    const revoked = revokeAgentInRegistry(agent_id);
+    const revoked_at = getAgent(agent_id)?.revoked_at ?? new Date().toISOString();
+    // One Black Box event per revoked agent: the target and every
+    // descendant invalidated by the cascade.
+    for (const id of revoked) {
+      safeRecord({
+        type: "agent_revoked",
+        agent_id: id,
+        payload: {
+          agent_id: id,
+          revoked_at,
+          revoked_by: agent_id,
+          cascade: id !== agent_id,
+        },
+      });
+    }
+    const response: RevokeAgentResponse = {
       agent_id,
-      payload: { agent_id, revoked_at: agent.revoked_at },
-    });
-    const response: RevokeAgentResponse = { agent_id, status: "revoked" };
+      status: "revoked",
+      revoked_descendants: revoked.filter((id) => id !== agent_id),
+    };
     res.json(response);
   } catch (err) {
     res.status(404).json({ error: (err as Error).message });
